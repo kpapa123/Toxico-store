@@ -6,7 +6,7 @@
      GOOGLE_CLIENT_ID, SITE_NAME (force le nom du site), GOOGLE_SITE_VERIFICATION (Search Console),
      TRUST_PROXY=1 (derrière un reverse proxy HTTPS), ANTHROPIC_API_KEY + ASSISTANT_MODEL (assistant IA),
      AI_DAILY_MAX (limite d'appels IA par jour, défaut 2000) */
-const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), https = require('https');
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), zlib = require('zlib'), https = require('https');
 const { baseProducts, extraProducts } = require('./seed.js');
 
 const PORT = +process.env.PORT || 3000;
@@ -72,6 +72,12 @@ const stockKey = o => o.pid + '|' + (o.opt || o.label);
 const safeOrder = o => { if (!o.delivery) return o; const { delivery, inline, file, ...r } = o; return { ...r, hasDelivery: true, fileName: file ? file.name : '', fileSize: file ? file.size : 0 }; };
 function backup() { try { flush(); const d = new Date().toISOString().slice(0, 13).replace(/[-T]/g, ''); fs.copyFileSync(DB_FILE, path.join(BACKUPS, 'db-' + d + '.json')); const all = fs.readdirSync(BACKUPS).filter(f => /^db-\d+\.json$/.test(f)).sort(); for (const f of all.slice(0, Math.max(0, all.length - 30))) fs.unlinkSync(path.join(BACKUPS, f)); } catch (e) { console.error('Backup impossible :', e.message); } }
 function save() { if (!timer) timer = setTimeout(flush, dbSize > 3e6 ? 1500 : 150); }
+/* Récupération du code admin : mets ADMIN_CODE_RESET=<nouveau code> (8 caractères min), redéploie, connecte-toi, change le code dans Admin, puis retire la variable.
+   Appliqué une seule fois par valeur : un redémarrage ne remet pas l'ancien code. Efface aussi le verrouillage après les échecs. */
+if (process.env.ADMIN_CODE_RESET) {
+  const rc = String(process.env.ADMIN_CODE_RESET), mark = crypto.createHash('sha256').update(rc).digest('hex').slice(0, 16);
+  if (rc.length >= 8 && db.settings.adminResetMark !== mark) { db.settings.adminHash = hashPw(rc); db.settings.adminResetMark = mark; db.adm = {}; db.adminFail = { n: 0, until: 0 }; console.warn('Code admin réinitialisé depuis ADMIN_CODE_RESET. Change-le dans Admin → Site & réglages, puis retire la variable.'); save(); }
+}
 save();
 save(); backup(); setInterval(backup, 6 * 36e5).unref();
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { flush(); process.exit(0); });
@@ -879,7 +885,20 @@ const SEC = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-orig
   'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline' https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://accounts.google.com; frame-src https://accounts.google.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'" };
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 const clientIp = req => str(TRUST_PROXY ? (String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() || req.socket.remoteAddress) : req.socket.remoteAddress, 60);
-function send(res, code, body, headers = {}) { res.writeHead(code, { ...SEC, ...headers }); res.end(body); }
+/* ---- compression (brotli/gzip) des pages et des réponses JSON : 4 à 5 fois moins de données sur mobile ---- */
+const zcache = new Map();
+function send(res, code, body, headers = {}) {
+  const ae = String((res.req && res.req.headers['accept-encoding']) || ''), ct = String(headers['Content-Type'] || '');
+  if (code === 200 && body && body.length > 1024 && /^(text\/|application\/(json|manifest))/.test(ct) && !headers['Content-Encoding'] && !headers['Content-Length']) {
+    const enc = /\bbr\b/.test(ae) ? 'br' : /\bgzip\b/.test(ae) ? 'gzip' : '';
+    if (enc) {
+      const buf = Buffer.from(body), key = enc + crypto.createHash('sha1').update(buf).digest('hex'); let z = zcache.get(key);
+      if (!z) { z = enc === 'br' ? zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }) : zlib.gzipSync(buf, { level: 6 }); zcache.set(key, z); if (zcache.size > 30) zcache.delete(zcache.keys().next().value); }
+      body = z; headers = { ...headers, 'Content-Encoding': enc, Vary: 'Accept-Encoding' };
+    }
+  }
+  res.writeHead(code, { ...SEC, ...headers }); res.end(body);
+}
 const json = (res, code, obj) => send(res, code, JSON.stringify(obj), { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
 function readBody(req, max = 8e6) { return new Promise((ok, ko) => { let n = 0; const ch = []; req.on('data', d => { n += d.length; if (n > max) { ko(E(413, 'Requête trop grosse.')); req.destroy(); } else ch.push(d); }); req.on('end', () => ok(Buffer.concat(ch).toString('utf8'))); req.on('error', ko); }); }
 function siteUrl(req) { const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost').split(',')[0].trim(); const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim(); return proto + '://' + host + '/'; }
@@ -991,7 +1010,11 @@ http.createServer(async (req, res) => {
     if (p === '/icon.svg') return send(res, 200, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="110" fill="' + escA(db.site.color) + '"/><text x="256" y="330" font-size="230" font-family="Arial,sans-serif" font-weight="800" fill="#fff" text-anchor="middle">' + escA(db.site.name.trim().slice(0, 1).toUpperCase()) + '</text></svg>', { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=3600' });
     if (p === '/robots.txt') return send(res, 200, 'User-agent: *\nAllow: /\nSitemap: ' + siteUrl(req) + 'sitemap.xml\n', { 'Content-Type': 'text/plain; charset=utf-8' });
     if (p === '/sitemap.xml') return send(res, 200, '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>' + escA(siteUrl(req)) + '</loc><lastmod>' + new Date().toISOString().slice(0, 10) + '</lastmod></url></urlset>\n', { 'Content-Type': 'application/xml; charset=utf-8' });
-    if (p === '/' || p === '/index.html') return send(res, 200, req.method === 'HEAD' ? '' : renderIndex(req), { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+    if (p === '/' || p === '/index.html') {
+      const html = renderIndex(req), et = 'W/"' + crypto.createHash('sha1').update(html).digest('hex').slice(0, 20) + '"';
+      if (req.headers['if-none-match'] === et) { res.writeHead(304, { ...SEC, ETag: et, 'Cache-Control': 'no-cache' }); return res.end(); }
+      return send(res, 200, req.method === 'HEAD' ? '' : html, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', ETag: et });
+    }
     return send(res, 404, 'Introuvable', { 'Content-Type': 'text/plain; charset=utf-8' });
   } catch (e) {
     if (!e.status) console.error(e);
